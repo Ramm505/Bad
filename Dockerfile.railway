@@ -1,0 +1,82 @@
+# Railway deployment Dockerfile for Task 4.
+# Uses the standard XGBoost distribution and exact versions from model metadata.
+FROM python:3.13.18-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PORT=8501
+
+WORKDIR /app
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libgomp1 ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install exact model runtime versions recorded during Task 4 export.
+COPY model_artifacts/task4_model_metadata.json /tmp/task4_model_metadata.json
+RUN python - <<'PY'
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+metadata = json.loads(Path('/tmp/task4_model_metadata.json').read_text())
+required = {
+    'numpy_version': 'numpy',
+    'pandas_version': 'pandas',
+    'scikit_learn_version': 'scikit-learn',
+    'joblib_version': 'joblib',
+    'xgboost_version': 'xgboost',
+}
+missing = [key for key in required if not metadata.get(key)]
+if missing:
+    raise SystemExit(f'Model metadata is missing package versions: {missing}')
+
+packages = [f'{package}=={metadata[key]}' for key, package in required.items()]
+packages.append('streamlit==1.68.0')
+print('Installing standard model runtime and Streamlit:', ' '.join(packages))
+subprocess.check_call([
+    sys.executable, '-m', 'pip', 'install', '--no-cache-dir',
+    '--default-timeout=120', '--retries=10', *packages
+])
+PY
+
+# Copy the app and required runtime assets into the image.
+COPY app.py ./app.py
+COPY model_artifacts/task4_bad_debt_model_bundle.joblib ./model_artifacts/task4_bad_debt_model_bundle.joblib
+COPY model_artifacts/task4_preprocessing.py ./model_artifacts/task4_preprocessing.py
+COPY model_artifacts/task4_model_metadata.json ./model_artifacts/task4_model_metadata.json
+COPY customer_data/task4_customer_feature_store.joblib ./customer_data/task4_customer_feature_store.joblib
+
+# Build-time smoke test: load artifacts and verify one prediction.
+RUN python - <<'PY'
+import importlib.util
+from pathlib import Path
+import joblib
+import xgboost
+
+bundle = joblib.load('model_artifacts/task4_bad_debt_model_bundle.joblib')
+store = joblib.load('customer_data/task4_customer_feature_store.joblib')
+metadata = __import__('json').loads(Path('model_artifacts/task4_model_metadata.json').read_text())
+assert xgboost.__version__ == metadata['xgboost_version'], (xgboost.__version__, metadata['xgboost_version'])
+assert bundle['model_name'] == 'XGBoost'
+assert len(bundle['feature_columns']) == 217
+spec = importlib.util.spec_from_file_location('task4_preprocessing', 'model_artifacts/task4_preprocessing.py')
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+result = module.predict_customer_records(store.head(1), bundle)
+assert len(result) == 1
+print('Railway Docker smoke test passed.')
+print('Standard XGBoost:', xgboost.__version__)
+PY
+
+RUN useradd --create-home --shell /usr/sbin/nologin appuser \
+    && chown -R appuser:appuser /app
+USER appuser
+
+EXPOSE 8501
+
+# Railway injects PORT; local Docker defaults to 8501.
+CMD ["sh", "-c", "streamlit run app.py --server.address=0.0.0.0 --server.port=${PORT:-8501} --server.headless=true --browser.gatherUsageStats=false"]
